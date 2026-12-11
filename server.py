@@ -50,6 +50,7 @@ class ServerGUI:
         self._ui_events = queue.SimpleQueue()
         self._listed_clients = ()
         self._displayed_clipboard = None
+        self._displayed_connection_info = None
         self._input_lock = threading.RLock()
         self._keyboard_targets = ()
         self._mouse_targets = ()
@@ -73,12 +74,15 @@ class ServerGUI:
             self.root, self.input_handler, self.log, server=True,
             on_active=self._stop_input_sharing, on_changed=self._update_controls,
         )
-        self.files = FileTransferController(self.root, self.log, self._ui_events.put, server=True)
         self.connections = ServerConnections(
             self.screen_width, self.screen_height, self._handle_message, self.log,
             desktop_channel=self.desktop.accept_channel,
             file_channel=lambda *args: self.files.accept_channel(*args),
             input_sharing=True, on_disconnect=self._release_client_input,
+        )
+        self.files = FileTransferController(
+            self.root, self.log, self._ui_events.put, server=True,
+            connection_health=self.connections.connection_health,
         )
 
         # 创建GUI
@@ -146,6 +150,7 @@ class ServerGUI:
     def _refresh_connections(self):
         clients = self.connections.clients()
         if clients == self._listed_clients:
+            self._update_connection_info()
             return
         self._listed_clients = clients
         session = self.desktop.session
@@ -205,11 +210,23 @@ class ServerGUI:
         )
         self.send_file_btn.config(state=state)
         self.send_msg_btn.config(state=state)
-        self.info_text.delete('1.0', tk.END)
+        self._update_connection_info()
+
+    def _update_connection_info(self):
         info = f"服务端屏幕 {self.screen_width}×{self.screen_height} · TCP 9999\n\n"
-        info += '\n'.join(f"{peer.label}\n{peer.system} · {peer.width}×{peer.height}\n"
-                          for peer in self._listed_clients)
-        self.info_text.insert('1.0', info)
+        for peer in self._listed_clients:
+            info += f"{peer.label}\n{peer.system} · {peer.width}×{peer.height}\n"
+            rtt, jitter = peer.health.snapshot()
+            if rtt is not None:
+                info += f"往返延迟 {rtt:.1f} ms"
+                if jitter is not None:
+                    info += f" · 抖动 {jitter:.1f} ms"
+                info += "\n"
+            info += "\n"
+        if info != self._displayed_connection_info:
+            self._displayed_connection_info = info
+            self.info_text.delete('1.0', tk.END)
+            self.info_text.insert('1.0', info)
 
     def toggle_server(self):
         if not self.running:
@@ -338,6 +355,25 @@ class ServerGUI:
             for device, (owner, remote) in tuple(self._remote_inputs.items()):
                 if owner is peer:
                     self._stop_remote_sharing(device, notify=False)
+            self._keyboard_targets = tuple(target for target in self._keyboard_targets if target is not peer)
+            self._mouse_targets = tuple(target for target in self._mouse_targets if target is not peer)
+            if not self._keyboard_targets:
+                self._held_keys.clear()
+            if not self._mouse_targets:
+                self._held_buttons.clear()
+
+    def _is_remote_caps(self, peer, data):
+        if sys.platform != 'darwin' or data.get('device') != 'keyboard' or data.get('kind') != 'key':
+            return False
+        with self._input_lock:
+            owner = self._remote_inputs.get('keyboard')
+            code = data.get('code')
+            if owner is None or owner[0] is not peer or type(code) is not int:
+                return False
+            key = owner[1].keys.get(code, data.get('key'))
+            return (isinstance(key, dict) and key.get('type') == 'special'
+                    and isinstance(key.get('name'), str)
+                    and key['name'].lower() in ('caps_lock', 'capslock', 'capslk'))
 
     def _receive_shared_input(self, peer, data):
         if not isinstance(data, dict):
@@ -346,6 +382,8 @@ class ServerGUI:
         if device not in ('keyboard', 'mouse'):
             return
         with self._input_lock:
+            if not self.running or not self.connections.is_connected(peer):
+                return
             kind = data.get('kind')
             if kind == 'start':
                 if self.desktop.active:
@@ -526,7 +564,21 @@ class ServerGUI:
 
     def _handle_message(self, peer, msg_type, data):
         if msg_type == MessageType.INPUT_SHARE:
-            self._receive_shared_input(peer, data)
+            if self._is_remote_caps(peer, data):
+                # macOS 输入法切换访问主线程，等待时不能持有输入锁。
+                applied = threading.Event()
+
+                def apply_caps():
+                    try:
+                        self._receive_shared_input(peer, data)
+                    finally:
+                        applied.set()
+
+                self._ui_events.put(apply_caps)
+                while self.connections.is_connected(peer) and not applied.wait(0.05):
+                    pass
+            else:
+                self._receive_shared_input(peer, data)
             return
         if msg_type in (MessageType.DESKTOP_REQUEST, MessageType.DESKTOP_RESPONSE,
                         MessageType.DESKTOP_STOP, MessageType.DESKTOP_AUDIO):

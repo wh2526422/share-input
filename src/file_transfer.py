@@ -6,6 +6,7 @@ import os
 import secrets
 import socket
 import tempfile
+import weakref
 import qt_runtime as tk
 from qt_runtime import connect_signal, W, C
 
@@ -20,6 +21,7 @@ import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from file_pacing import FilePacer
 from protocol import MessageType, Protocol
 
 
@@ -52,7 +54,7 @@ def _file_metadata(data):
     return name, size
 
 
-def _send_bytes(connection, filename, size, progress):
+def _send_bytes(connection, filename, size, progress, pacer=None):
     with open(filename, 'rb') as source:
         if os.fstat(source.fileno()).st_size != size:
             raise OSError("源文件大小已变化，请重新发送")
@@ -63,7 +65,8 @@ def _send_bytes(connection, filename, size, progress):
                 raise OSError("源文件读取不完整")
             remaining = memoryview(block)
             while remaining:
-                count = connection.send(remaining)
+                allowance = pacer.take(len(remaining)) if pacer is not None else len(remaining)
+                count = connection.send(remaining[:allowance])
                 if not count:
                     raise OSError("文件通道已断开")
                 remaining = remaining[count:]
@@ -146,12 +149,14 @@ class _FileOffer:
 
 
 class FileTransferController:
-    def __init__(self, root, log, post, server=False):
+    def __init__(self, root, log, post, server=False, connection_health=None):
         self.root = root
         self.log = log
         self.post = post
         self.server = server
         self._lock = threading.Lock()
+        self._connection_health = connection_health
+        self._pacers = weakref.WeakKeyDictionary()
         self._offers = {}
         self._channels = set()
         self._closed = False
@@ -234,6 +239,17 @@ class FileTransferController:
             connection.close()
             raise
 
+    def _pacer(self, control):
+        health = self._connection_health(control) if self._connection_health is not None else None
+        if health is None:
+            return None
+        with self._lock:
+            pacer = self._pacers.get(control)
+            if pacer is None:
+                pacer = FilePacer(health)
+                self._pacers[control] = pacer
+            return pacer
+
     def _upload_file(self, control, token, filename, size, progress):
         with self._open_channel(control, token, direction='upload',
                                 name=os.path.basename(filename), size=size) as connection:
@@ -243,7 +259,7 @@ class FileTransferController:
                 if connection.recv(1) != ACCEPT:
                     raise OSError("对端未接受文件")
                 connection.settimeout(TRANSFER_TIMEOUT)
-                _send_bytes(connection, filename, size, progress)
+                _send_bytes(connection, filename, size, progress, self._pacer(control))
             finally:
                 self._untrack(connection)
 
@@ -297,7 +313,7 @@ class FileTransferController:
                 raise OSError("对端取消保存")
             connection.settimeout(TRANSFER_TIMEOUT)
             connection.sendall(ACCEPT)
-            _send_bytes(connection, offer.filename, offer.size, offer.progress)
+            _send_bytes(connection, offer.filename, offer.size, offer.progress, self._pacer(control))
         except (OSError, ValueError) as exc:
             offer.result.set_exception(exc)
         else:

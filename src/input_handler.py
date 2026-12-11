@@ -61,9 +61,12 @@ class InputHandler:
                 on_scroll(x, y, dx, dy)
         
         options = {}
+        listener_class = mouse.Listener
         if platform.system() == 'Darwin':
+            from macos_listener import MacMouseListener
+            listener_class = MacMouseListener
             options['darwin_intercept'] = self.keyboard_controller.merge_mouse_modifiers
-        self.mouse_listener = mouse.Listener(
+        self.mouse_listener = listener_class(
             on_move=on_move_wrapper,
             on_click=on_click_wrapper,
             on_scroll=on_scroll_wrapper,
@@ -135,6 +138,7 @@ class InputHandler:
         self.reset_remote_modifiers()
         if self.mouse_listener:
             self.mouse_listener.stop()
+            self.mouse_listener = None
         if self.keyboard_listener:
             self.keyboard_listener.stop()
 

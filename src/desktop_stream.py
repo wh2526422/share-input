@@ -549,6 +549,10 @@ class DesktopSession:
                     self._probe = None
             close_socket(connection)
 
+    def network_latency_sample(self):
+        with self._lock:
+            return self.network_rtt_ms, self.network_rtt_updated_at
+
     def close(self, error=None):
         with self._lock:
             if self.closed.is_set():

@@ -6,8 +6,10 @@ from src import qt_runtime as tk
 
 import socket
 import secrets
+import select
 import queue
 import threading
+import time
 import sys
 import os
 import platform
@@ -24,6 +26,7 @@ if src_path not in sys.path:
     sys.path.insert(1, src_path)
 
 from protocol import Protocol, MessageType
+from connection_health import ConnectionHealth, DEGRADED_TIMEOUT, DISCONNECT_TIMEOUT, HEARTBEAT_INTERVAL
 from desktop import DesktopController
 from ui import MainView, GREEN, MUTED
 from input_handler import InputHandler
@@ -31,6 +34,11 @@ from clipboard_sync import ClipboardSync
 from config import Config
 from file_transfer import FileTransfer, FileTransferController
 from desktop_stream import COORD_MAX
+from key_mapping import normalize_key_data
+
+
+SERVER_PORT = 9999
+RECONNECT_DELAYS_MS = (0, 500, 1000, 2000, 3000, 5000)
 
 
 class ClientGUI:
@@ -54,9 +62,13 @@ class ClientGUI:
         
         # 客户端状态
         self.socket = None
-        self.running = False
         self.server_ip = ''
         self.connected = False
+        self._retry_attempt = None
+        self._retry_after_id = None
+        self._health = None
+        self._heartbeat_stop = None
+        self._network_degraded = False
         self._desktop_supported = False
         self._file_token = ''
         self._sharing_supported = False
@@ -66,6 +78,8 @@ class ClientGUI:
         self._receiving = {'keyboard': False, 'mouse': False}
         self._held_keys = {}
         self._held_buttons = set()
+        self._remote_keys = {}
+        self._remote_buttons = set()
         self._next_key_code = 0
         self._input_messages = queue.Queue(maxsize=256)
         self._input_sender_closed = threading.Event()
@@ -90,7 +104,8 @@ class ClientGUI:
             self.root, self.input_handler, self.log, on_active=self._stop_input_sharing,
             on_changed=self._update_desktop_button,
         )
-        self.files = FileTransferController(self.root, self.log, self._ui)
+        self.files = FileTransferController(
+            self.root, self.log, self._ui, connection_health=self._connection_health)
 
         # 创建GUI
         self._create_gui()
@@ -138,14 +153,16 @@ class ClientGUI:
         if not self._input_sender_closed.is_set():
             self._ui_poll_id = self.root.after(20, self._drain_ui)
 
-    def _request_disconnect(self, connection):
+    def _request_disconnect(self, connection, reason="主连接已中断"):
         if self.socket is not connection or self._disconnect_pending is connection:
             return
         self._disconnect_pending = connection
-        def disconnect_current():
-            if self.socket is connection:
-                self.disconnect()
-        self._ui_events.put(disconnect_current)
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        # 即使调用者在 GUI 线程，也等当前操作退出后再清理会话。
+        self._ui_events.put(lambda: self._connection_lost(reason) if self.socket is connection else None)
 
     def log(self, message, level="INFO"):
         """添加日志"""
@@ -175,40 +192,53 @@ class ClientGUI:
     
     def update_info(self):
         """更新连接信息"""
+        if self.connected:
+            state = '连接不稳定' if self._network_degraded else '已连接'
+        elif self._retry_attempt is not None:
+            state = '正在重连'
+        else:
+            state = '连接中' if self.socket is not None else '未连接'
         info = f"""
 客户端信息
 {'='*50}
 系统: {platform.system()} {platform.release()}
 本地屏幕: {self.screen_width}x{self.screen_height}
-状态: {'已连接' if self.connected else '未连接'}
+状态: {state}
 
 服务器信息
 {'='*50}
 """
         if self.connected:
-            info += f"地址: {self.server_ip}:9999\n"
+            info += f"地址: {self.server_ip}:{SERVER_PORT}\n"
             info += f"屏幕尺寸: {self.remote_screen_width}x{self.remote_screen_height}\n"
-        else:
-            info += "未连接\n"
+            rtt, jitter = self._health.snapshot()
+            info += f"往返延迟: {rtt:.1f} ms\n" if rtt is not None else "往返延迟: 暂无测量\n"
+            if jitter is not None:
+                info += f"往返延迟抖动: {jitter:.1f} ms\n"
         
         def _do():
             try:
                 self.info_text.delete(1.0, tk.END)
                 self.info_text.insert(1.0, info)
                 self.peer_label.config(
-                    text=f"服务端 {self.server_ip}\n{self.remote_screen_width} × {self.remote_screen_height} · 已连接"
-                    if self.connected else "尚未连接服务端")
+                    text=f"服务端 {self.server_ip}\n{self.remote_screen_width} × {self.remote_screen_height} · {state}"
+                    if self.connected else f"服务端 {self.server_ip} · {state}"
+                    if self.socket is not None or self._retry_attempt is not None else "尚未连接服务端")
             except Exception:
                 pass
         self._ui(_do)
     
     def send_file(self):
         """发送文件到服务端"""
-        if not self.socket:
+        if not self.connected:
             self.log("未连接到服务器！", "WARNING")
             return
         
         self.files.send_files(((self.socket, f"服务端 {self.server_ip}", self._file_token),))
+
+    def _connection_health(self, connection):
+        health = self._health
+        return health if connection is self.socket else None
 
     def _update_desktop_button(self):
         busy = self.desktop.session is not None
@@ -331,7 +361,7 @@ class ClientGUI:
 
     def send_text_message(self):
         """发送文本消息"""
-        if not self.socket:
+        if not self.connected:
             return
         
         message = self.message_entry.get().strip()
@@ -374,126 +404,121 @@ class ClientGUI:
         self._ui(_do)
     
     def connect_to_server(self):
-        """连接到服务器"""
-        if self.connected:
-            self.log("已经连接到服务器", "INFO")
+        if self.socket is not None or self._retry_attempt is not None:
             return
-        
-        self.server_ip = self.server_entry.get().strip()
-        if not self.server_ip:
+        address = self.server_entry.get().strip()
+        if not address:
             self.log("请输入服务器地址！", "WARNING")
             return
-        
-        # 禁用连接按钮，并更新文本为连接中
-        self.connect_btn.config(state=tk.DISABLED, text="连接中...")
-        self.status_label.config(text="● 连接中", foreground="orange")
-        
-        def connect_thread():
+        self.server_ip = address
+        self._start_connection()
+
+    def _start_connection(self):
+        self._retry_after_id = None
+        retrying = self._retry_attempt is not None
+        try:
+            connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        except OSError as exc:
+            self._connection_lost(f"创建连接失败：{exc}")
+            return
+        self.socket = connection
+        self.connect_btn.config(state=tk.DISABLED, text="重连中" if retrying else "连接中")
+        self.disconnect_btn.config(state=tk.NORMAL)
+        self.status_label.config(text="● 正在重连" if retrying else "● 连接中", foreground="orange")
+        self.update_info()
+        threading.Thread(target=self._connect, args=(connection, self.server_ip), daemon=True).start()
+
+    def _connect(self, connection, address):
+        try:
+            connection.settimeout(6)
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             try:
-                self.log(f"正在连接到服务器: {self.server_ip}:9999")
-                
-                self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                self.socket.settimeout(10)  # 10秒超时
-                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                
-                # 开启 TCP Keep-Alive 以在断网时快速检测到断开
-                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if sys.platform.startswith('linux'):
+                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
+                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3)
+                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+                elif sys.platform == 'win32':
+                    connection.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 5000, 3000))
+                elif sys.platform == 'darwin':
+                    connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, 'TCP_KEEPALIVE', 0x10), 5)
+            except (AttributeError, OSError):
+                pass
+            connection.connect((address, SERVER_PORT))
+            response = Protocol.receive_message(connection, max_size=65536)
+            if not response or response[0] != MessageType.SCREEN_INFO or not isinstance(response[1], dict):
+                raise ValueError("服务端未返回屏幕信息")
+            data = response[1]
+            if any(type(data.get(axis)) is not int or data[axis] <= 0 for axis in ('width', 'height')):
+                raise ValueError("服务端屏幕尺寸无效")
+            screen_data = {
+                'width': self.screen_width,
+                'height': self.screen_height,
+                'desktop': True,
+                'name': socket.gethostname(),
+                'system': f"{platform.system()} {platform.release()}"
+            }
+            if data.get('input_receive_state') is True:
+                screen_data['input_receive_state'] = True
+            token = secrets.token_hex(32) if data.get('files') is True else ''
+            if token:
+                screen_data['file_token'] = token
+            Protocol.send_message(connection, Protocol.encode(MessageType.SCREEN_INFO, screen_data))
+            connection.settimeout(DISCONNECT_TIMEOUT)
+
+            health = ConnectionHealth()
+            ready = threading.Event()
+
+            def activate():
                 try:
-                    if platform.system() == "Linux":
-                        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
-                        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3)
-                        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
-                    elif platform.system() == "Windows":
-                        self.socket.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 5000, 3000))
-                    elif platform.system() == "Darwin":
-                        self.socket.setsockopt(socket.IPPROTO_TCP, 0x10, 5) # TCP_KEEPALIVE = 0x10
-                except AttributeError:
-                    pass # 不支持该系统的特定参数时忽略
-                
-                self.socket.connect((self.server_ip, 9999))
-                self.socket.settimeout(None)  # 取消超时
-                self.running = True
-                self.connected = True
-                
-                self.log("已连接到服务器", "SUCCESS")
-                
-                # 保存到历史
+                    self._on_connected(connection, data, token, health)
+                    ready.set()
+                except (OSError, RuntimeError, tk.TclError) as exc:
+                    self._request_disconnect(connection, f"启动连接失败：{exc}")
+
+            self._ui(activate, connection)
+            while self.socket is connection:
+                if ready.wait(0.1):
+                    if self.socket is connection:
+                        self._receive_loop(connection, health)
+                    return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._request_disconnect(connection, f"主连接错误：{exc}")
+
+    def _on_connected(self, connection, data, token, health):
+        recovered = self._retry_attempt is not None
+        self.remote_screen_width = data['width']
+        self.remote_screen_height = data['height']
+        self._desktop_supported = data.get('desktop') is True
+        self._sharing_supported = data.get('input_sharing') is True
+        self._receive_state_supported = data.get('input_receive_state') is True
+        self._file_token = token
+        self._health = health
+        self._heartbeat_stop = threading.Event()
+        self.connected = True
+
+        self.clipboard_sync = ClipboardSync(
+            lambda content: self._on_clipboard_change(content, connection), publish_initial=False)
+        self.clipboard_sync.start()
+        self._start_input_listeners()
+
+        self.status_label.config(text="● 已连接", foreground=GREEN)
+        self.connect_btn.config(state=tk.DISABLED, text="连接")
+        self.send_msg_btn.config(state=tk.NORMAL)
+        self.send_file_btn.config(state=tk.DISABLED if token else tk.NORMAL)
+        self._update_desktop_button()
+        self.update_info()
+        if not recovered:
+            try:
                 self.config.add_server_history(self.server_ip, self.server_ip)
-                self.root.after(0, self._update_history_list)
-                
-                # 更新GUI状态
-                self.root.after(0, lambda: self.status_label.config(
-                    text="● 已连接", foreground=GREEN))
-                self.root.after(0, lambda: self.send_msg_btn.config(state=tk.NORMAL))
-                self.root.after(0, lambda: self.connect_btn.config(state=tk.DISABLED, text="连接"))
-                self.root.after(0, lambda: self.disconnect_btn.config(state=tk.NORMAL))
-                
-                # 接收服务器屏幕信息
-                result = Protocol.receive_message(self.socket)
-                if result:
-                    msg_type, data = result
-                    if msg_type == MessageType.SCREEN_INFO:
-                        self.remote_screen_width = data['width']
-                        self.remote_screen_height = data['height']
-                        self._desktop_supported = data.get('desktop') is True
-                        self._sharing_supported = data.get('input_sharing') is True
-                        self._receive_state_supported = data.get('input_receive_state') is True
-                        self._file_token = secrets.token_hex(32) if data.get('files') is True else ''
-                        self.root.after(0, self._update_desktop_button)
-                        self.log(f"服务器屏幕: {self.remote_screen_width}x{self.remote_screen_height}")
-                
-                # 发送本地屏幕信息和系统信息
-                screen_data = {
-                    'width': self.screen_width, 
-                    'height': self.screen_height,
-                    'desktop': True,
-                    'name': socket.gethostname(),
-                    'system': f"{platform.system()} {platform.release()}"
-                }
-                if self._receive_state_supported:
-                    screen_data['input_receive_state'] = True
-                if self._file_token:
-                    screen_data['file_token'] = self._file_token
-                msg = Protocol.encode(MessageType.SCREEN_INFO, screen_data)
-                Protocol.send_message(self.socket, msg)
-                if not self._file_token:
-                    self.root.after(0, lambda: self.send_file_btn.config(state=tk.NORMAL))
-                
-                self.log(f"本地屏幕: {self.screen_width}x{self.screen_height}")
-                self.log(f"系统: {platform.system()} {platform.release()}")
-                
-                # 启动剪贴板同步
-                self.clipboard_sync = ClipboardSync(self._on_clipboard_change, publish_initial=False)
-                self.clipboard_sync.start()
-                
-                # Mac 本地鼠标需要合并远端修饰键，也必须启动鼠标监听。
-                self.root.after(0, self._start_input_listeners)
-                
-                # 更新信息显示
-                self.root.after(0, self.update_info)
-                
-                # 开始心跳发送线程
-                threading.Thread(target=self._heartbeat_loop, daemon=True).start()
-                
-                # 接收消息循环
-                self._receive_loop()
-                
-            except socket.timeout:
-                self.log("连接超时", "ERROR")
-                self.log(f"连接超时，请检查服务器地址和网络", "ERROR")
-                self.root.after(0, lambda: self.connect_btn.config(state=tk.NORMAL, text="连接"))
-                self.root.after(0, lambda: self.status_label.config(text="● 未连接", foreground=MUTED))
-                self.root.after(0, self.disconnect)
-            except Exception as e:
-                self.log(f"连接失败: {e}", "ERROR")
-                self.log(f"无法连接到服务器:\n{e}", "ERROR")
-                self.root.after(0, lambda: self.connect_btn.config(state=tk.NORMAL, text="连接"))
-                self.root.after(0, lambda: self.status_label.config(text="● 未连接", foreground=MUTED))
-                self.root.after(0, self.disconnect)
-        
-        threading.Thread(target=connect_thread, daemon=True).start()
-    
-    
+                self._update_history_list()
+            except (KeyError, TypeError, AttributeError) as exc:
+                self.log(f"连接历史无法更新：{exc}", "WARNING")
+        self._retry_attempt = 0
+        self.log("已重新连接到服务器" if recovered else "已连接到服务器", "SUCCESS")
+        threading.Thread(target=self._heartbeat_loop,
+                         args=(connection, self._health, self._heartbeat_stop), daemon=True).start()
+
     def stop(self):
         """完全停止客户端"""
         self._input_sender_closed.set()
@@ -515,59 +540,84 @@ class ClientGUI:
             sys.exit(0)
             
     def disconnect(self):
-        """断开连接"""
+        """主动断开，同时取消自动重连。"""
+        if self._retry_after_id is not None:
+            self.root.after_cancel(self._retry_after_id)
+            self._retry_after_id = None
+        self._retry_attempt = None
+        self._clear_connection()
+        self._show_disconnected()
+        self.log("已断开连接")
+
+    def _clear_connection(self):
         connection, self.socket = self.socket, None
         self._disconnect_pending = None
+        self.connected = False
+        if self._heartbeat_stop is not None:
+            self._heartbeat_stop.set()
+            self._heartbeat_stop = None
         if connection is not None:
             try:
                 connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             connection.close()
-        self._stop_input_sharing()
+        self._desktop_supported = False
         self._sharing_supported = False
         self._receive_state_supported = False
-        self._receiving = {'keyboard': False, 'mouse': False}
-        self.running = False
-        self.connected = False
-        self._desktop_supported = False
         self._file_token = ''
+        self._health = None
+        self._network_degraded = False
         self.desktop.end(notify_peer=False)
-        self.input_handler.reset_remote_modifiers()
-        
+        with self._input_lock:
+            self._stop_input_sharing()
+            for data in self._remote_keys.values():
+                self.input_handler.simulate_key_release(
+                    dict(data, cancelled=True) if data.get('name') == 'caps_lock' else data)
+            for button in self._remote_buttons:
+                self.input_handler.simulate_mouse_click(button, False)
+            self._remote_keys.clear()
+            self._remote_buttons.clear()
+            self.input_handler.reset_remote_modifiers()
+            self._receiving = {'keyboard': False, 'mouse': False}
+
         if self.clipboard_sync:
             self.clipboard_sync.stop()
             self.clipboard_sync = None
-        
-        self.log("已断开连接", "INFO")
+        self.send_msg_btn.config(state=tk.DISABLED)
+        self.send_file_btn.config(state=tk.DISABLED)
+        self._update_desktop_button()
 
-        # 更新GUI（必须在主线程）
-        def _do():
-            try:
-                self.status_label.config(text="● 未连接", foreground=MUTED)
-                self.send_file_btn.config(state=tk.DISABLED)
-                self.send_msg_btn.config(state=tk.DISABLED)
-                self.disconnect_btn.config(state=tk.DISABLED)
-                self.connect_btn.config(state=tk.NORMAL, text="连接")
-                self._update_desktop_button()
-            except Exception:
-                pass
+    def _show_disconnected(self):
+        self.status_label.config(text="● 未连接", foreground=MUTED)
+        self.disconnect_btn.config(state=tk.DISABLED)
+        self.connect_btn.config(state=tk.NORMAL, text="连接")
+        self.update_info()
 
-        self._ui(_do)
-        self._ui(self.update_info)
-    
-    def _heartbeat_loop(self, connection=None):
-        """发送心跳循环"""
-        import time
-        connection = self.socket if connection is None else connection
-        while self.running and self.socket is connection:
+    def _connection_lost(self, reason):
+        self._clear_connection()
+        if self._retry_attempt is None:
+            self._show_disconnected()
+            self.log(reason, "WARNING")
+            return
+
+        delay = RECONNECT_DELAYS_MS[self._retry_attempt]
+        self._retry_attempt = min(self._retry_attempt + 1, len(RECONNECT_DELAYS_MS) - 1)
+        self.status_label.config(text="● 正在重连", foreground="orange")
+        self.connect_btn.config(state=tk.DISABLED, text="重连中")
+        self.update_info()
+        self.log(f"{reason}，{'即将' if not delay else f'{delay / 1000:g} 秒后'}重连", "WARNING")
+        self._retry_after_id = self.root.after(delay, self._start_connection)
+
+    def _heartbeat_loop(self, connection, health, stopped):
+        while not stopped.is_set() and self.socket is connection:
             try:
-                msg = Protocol.encode(MessageType.HEARTBEAT, {})
-                Protocol.send_message(connection, msg)
-                time.sleep(2)
-            except:
-                break
-    
+                Protocol.send_message(connection, Protocol.encode(MessageType.HEARTBEAT, health.ping()))
+            except OSError:
+                self._request_disconnect(connection, "心跳发送失败")
+                return
+            stopped.wait(HEARTBEAT_INTERVAL)
+
     def _start_input_listeners(self):
         """启动输入监听"""
         if not self.connected:
@@ -654,54 +704,57 @@ class ClientGUI:
         except:
             pass
     
-    def _receive_loop(self, connection=None):
-        """接收消息循环"""
-        import select
-        import time
-        connection = self.socket if connection is None else connection
-        last_receive_time = time.time()
-
-        while self.running and self.socket is connection:
-            try:
-                # 使用 select 检查有没有数据来，1秒超时
-                ready, _, _ = select.select([connection], [], [], 1.0)
-                
-                if not ready:
-                    # 如果超过 6 秒什么都没收到（包括心跳），认为是断网
-                    if time.time() - last_receive_time > 6.0:
-                        self.log("服务器无响应，连接已断开", "WARNING")
-                        self._request_disconnect(connection)
-                        break
-                    continue
-                
-                result = Protocol.receive_message(connection)
-                if self.socket is not connection:
-                    return
-                if not result:
-                    self.log("服务器断开连接", "WARNING")
-                    self._request_disconnect(connection)
-                    break
-                
-                last_receive_time = time.time()
-                msg_type, data = result
+    def _receive_loop(self, connection, health):
+        last_receive = time.monotonic()
+        degraded = False
+        while self.socket is connection:
+            now = time.monotonic()
+            elapsed = now - last_receive
+            if elapsed >= DISCONNECT_TIMEOUT:
+                self._request_disconnect(connection, "服务端心跳超时")
+                return
+            if elapsed >= DEGRADED_TIMEOUT and not degraded:
+                degraded = True
+                self._ui(lambda: self._update_network_status(True), connection)
+            ready, _, _ = select.select([connection], [], [], 0.25)
+            if not ready:
+                continue
+            result = Protocol.receive_message(connection)
+            if not result:
+                self._request_disconnect(connection, "服务端连接已关闭或读取超时")
+                return
+            if self.socket is not connection:
+                return
+            last_receive = time.monotonic()
+            if degraded:
+                degraded = False
+                self._ui(lambda: self._update_network_status(False), connection)
+            msg_type, data = result
+            if msg_type == MessageType.HEARTBEAT:
+                reply = health.receive(data)
+                if reply is not None:
+                    Protocol.send_message(connection, Protocol.encode(MessageType.HEARTBEAT, reply))
+                self._ui(self.update_info, connection)
+            elif isinstance(data, dict):
                 self._handle_message(msg_type, data, connection)
-                
-            except Exception as e:
-                if self.socket is not connection or not self.running:
-                    return
-                self.log(f"接收消息错误: {e}", "ERROR")
-                self._request_disconnect(connection)
-                break
-    
-    def _handle_message(self, msg_type, data, connection=None):
+
+    def _update_network_status(self, degraded):
+        self._network_degraded = degraded
+        self.status_label.config(text="● 连接不稳定" if degraded else "● 已连接",
+                                 foreground="orange" if degraded else GREEN)
+        self.update_info()
+
+    def _handle_message(self, msg_type, data, connection):
         """处理接收到的消息"""
+        if connection is not self.socket:
+            return
         if msg_type == MessageType.INPUT_SHARE:
             if connection is self.socket and self._sharing_supported:
                 self._receive_sharing_state(data, connection)
         elif msg_type == MessageType.FILE_CHANNEL:
             if connection is not None and connection is self.socket and self._file_token:
                 if isinstance(data, dict) and data.get('ready') is True:
-                    self._ui(lambda: self.send_file_btn.config(state=tk.NORMAL))
+                    self._ui(lambda: self.send_file_btn.config(state=tk.NORMAL), connection)
         elif msg_type == MessageType.FILE_OFFER:
             if connection is not None and connection is self.socket and self._file_token:
                 self.files.receive_offer(connection, self._file_token, f"服务端 {self.server_ip}", data)
@@ -710,35 +763,28 @@ class ClientGUI:
             if connection is not None and connection is self.socket and self._desktop_supported:
                 self.desktop.receive(connection, f"服务端 {self.server_ip}", msg_type, data)
 
-        elif msg_type == MessageType.MOUSE_MOVE:
-            if not data.get('force') or data.get('move_cursor', True):
-                try:
-                    self.input_handler.simulate_mouse_move(data['x'], data['y'])
-                except Exception as e:
-                    self.log(f"鼠标移动错误: {e}", "ERROR")
+        elif msg_type in (MessageType.MOUSE_MOVE, MessageType.MOUSE_CLICK, MessageType.MOUSE_SCROLL,
+                          MessageType.KEY_PRESS, MessageType.KEY_RELEASE):
+            is_key = msg_type in (MessageType.KEY_PRESS, MessageType.KEY_RELEASE)
+            if is_key:
+                data = {**data, **normalize_key_data(data, platform.system())}
+            if is_key and sys.platform == 'darwin' and data.get('name') == 'caps_lock':
+                # 切换输入法会访问主线程。放到 GUI 执行，同时保持后续按键的顺序。
+                applied = threading.Event()
 
-        elif msg_type == MessageType.MOUSE_CLICK:
-            try:
-                self.input_handler.simulate_mouse_click(data['button'], data['pressed'])
-            except Exception as e:
-                self.log(f"点击模拟失败: {e}", "ERROR")
+                def apply_caps():
+                    try:
+                        self._apply_remote_input(msg_type, data)
+                    finally:
+                        applied.set()
 
-        elif msg_type == MessageType.MOUSE_SCROLL:
-            self.input_handler.simulate_mouse_scroll(data['dx'], data['dy'])
-
-        elif msg_type == MessageType.KEY_PRESS:
-            try:
-                char = data.get('char', '').lower()
-                if char in ('c', 'v'):
-                    with self.input_handler.keyboard_controller.modifiers as modifiers:
-                        if Key.cmd in modifiers:
-                            self.log(f"收到组合键 Command+{char.upper()}")
-                self.input_handler.simulate_key_press(data)
-            except Exception as e:
-                self.log(f"按键模拟失败: {e}", "ERROR")
-
-        elif msg_type == MessageType.KEY_RELEASE:
-            self.input_handler.simulate_key_release(data)
+                self._ui(apply_caps, connection)
+                while self.socket is connection and not applied.wait(0.05):
+                    pass
+            else:
+                with self._input_lock:
+                    if connection is self.socket:
+                        self._apply_remote_input(msg_type, data)
 
         elif msg_type == MessageType.CLIPBOARD:
             content = data.get('content')
@@ -750,7 +796,10 @@ class ClientGUI:
                 FileTransfer.receive_file(file_info_json, self.log, self.root)
             else:
                 # 普通剪贴板
-                self.clipboard_sync.set_clipboard(content)
+                clipboard = self.clipboard_sync
+                if clipboard is None or connection is not self.socket:
+                    return
+                clipboard.set_clipboard(content)
                 self.log(f"接收剪贴板: {content[:30]}...")
                 self._ui(lambda: self.update_clipboard_display(content), connection)
     
@@ -760,6 +809,38 @@ class ClientGUI:
             self.add_message_to_display(f"服务端: {content}", "server")
             self.log(f"收到消息: {content[:30]}...")
     
+    def _apply_remote_input(self, msg_type, data):
+        if msg_type == MessageType.MOUSE_MOVE:
+            if not data.get('force') or data.get('move_cursor', True):
+                self.input_handler.simulate_mouse_move(data['x'], data['y'])
+        elif msg_type == MessageType.MOUSE_CLICK:
+            button = data['button']
+            if button not in ('left', 'right', 'middle'):
+                return
+            if data['pressed']:
+                self._remote_buttons.add(button)
+            else:
+                self._remote_buttons.discard(button)
+            self.input_handler.simulate_mouse_click(button, data['pressed'])
+        elif msg_type == MessageType.MOUSE_SCROLL:
+            self.input_handler.simulate_mouse_scroll(data['dx'], data['dy'])
+        else:
+            key_type = data.get('type')
+            value = data.get({'char': 'char', 'special': 'name', 'vk': 'vk'}.get(key_type, ''))
+            if not isinstance(value, (str, int)):
+                return
+            identity = key_type, value
+            if msg_type == MessageType.KEY_PRESS:
+                self._remote_keys.setdefault(identity, data)
+                if key_type == 'char' and value in ('c', 'C', 'v', 'V'):
+                    with self.input_handler.keyboard_controller.modifiers as modifiers:
+                        if Key.cmd in modifiers:
+                            self.log(f"收到组合键 Command+{value.upper()}")
+                self.input_handler.simulate_key_press(data)
+            else:
+                self._remote_keys.pop(identity, None)
+                self.input_handler.simulate_key_release(data)
+
     def run(self):
         """运行GUI"""
         self.root.mainloop()

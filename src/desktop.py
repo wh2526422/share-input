@@ -188,9 +188,11 @@ class DesktopController:
                 self.log("投屏媒体通道已连接")
                 if session.viewer:
                     self.log("网络延迟探测已启用" if session.network_latency else "对端未支持独立网络延迟探测，请更新对端")
-            if session.viewer and session.network_rtt_ms is not None and not self._reported_network_rtt:
-                self._reported_network_rtt = True
-                self.log(f"网络往返延迟 {session.network_rtt_ms:.0f} ms")
+            if session.viewer and not self._reported_network_rtt:
+                rtt, _ = session.network_latency_sample()
+                if rtt is not None:
+                    self._reported_network_rtt = True
+                    self.log(f"网络往返延迟 {rtt:.0f} ms")
             stats = session.take_performance_stats()
             if stats is not None and self.performance_logging:
                 names = {'capture_encode':'采集/编码', 'send':'写入发送缓冲', 'receive':'收帧等待',

@@ -5,7 +5,34 @@ from concurrent.futures import ThreadPoolExecutor
 
 from AppKit import NSEvent, NSSystemDefined
 from Foundation import NSOperationQueue
-from Quartz import CGEventCreateCopy, CGEventGetFlags
+from CoreFoundation import CFMachPortInvalidate
+from pynput.mouse import Listener as DarwinMouseListener
+from Quartz import (CGEventCreateCopy, CGEventGetFlags, CGEventTapEnable,
+                    kCGEventTapDisabledByTimeout, kCGEventTapDisabledByUserInput)
+
+
+class MacMouseListener(DarwinMouseListener):
+    _tap = None
+
+    def _create_event_tap(self):
+        self._tap = super()._create_event_tap()
+        return self._tap
+
+    def _handler(self, proxy, event_type, event, refcon):
+        # 停用通知可能没有鼠标事件，必须在 pynput 读取事件字段前处理。
+        if event_type in (kCGEventTapDisabledByTimeout, kCGEventTapDisabledByUserInput):
+            if self.running and self._tap is not None:
+                CGEventTapEnable(self._tap, True)
+            return event
+        return super()._handler(proxy, event_type, event, refcon)
+
+    def _run(self):
+        try:
+            super()._run()
+        finally:
+            if self._tap is not None:
+                CFMachPortInvalidate(self._tap)
+                self._tap = None
 
 
 class MacKeyboardListener(DarwinKeyboardListener):

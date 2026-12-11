@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from qt_runtime import connect_signal, C, G, W
 from desktop_keys import DesktopKeys
+from desktop_network import DesktopQuality, MAX_SAMPLE_AGE
 from key_mapping import X11_MODIFIERS
 from desktop_stream import COORD_MAX, FPS_PROFILES, RESOLUTION_PROFILES
 
@@ -175,6 +176,8 @@ class DesktopViewer(C.QObject):
         self._mouse_grabbed=False
         self.native_caps=False
         self._input_epoch=0
+        adaptive = session.network_latency and (session.live_resolution or session.live_fps)
+        self._quality = DesktopQuality(session) if adaptive else None
         self._keys=DesktopKeys(session.send_input,aqua=sys.platform=='darwin',sync_modifiers=True)
         self.screen=Screen(self); layout=W.QVBoxLayout(self.window); layout.setContentsMargins(0,0,0,0); layout.addWidget(self.screen)
         self.toolbar=W.QFrame(self.window); self.toolbar.setObjectName('remoteToolbar')
@@ -204,8 +207,12 @@ class DesktopViewer(C.QObject):
         self.groups={}
         profiles=[]
         if session.live_display: profiles.append(('display','显示器',[(i,f'显示器 {i+1} · {s["width"]}×{s["height"]}') for i,s in enumerate(session.displays)]))
-        if session.live_resolution: profiles.append(('resolution','分辨率',[(p,p) for p in RESOLUTION_PROFILES]))
-        if session.live_fps: profiles.append(('fps','帧率',[(p,f'{p} 帧/秒') for p in FPS_PROFILES]))
+        if session.live_resolution:
+            profiles.append(('resolution', '分辨率上限' if adaptive else '分辨率',
+                             [(profile, profile) for profile in RESOLUTION_PROFILES]))
+        if session.live_fps:
+            profiles.append(('fps', '帧率上限' if adaptive else '帧率',
+                             [(fps, f'{fps} 帧/秒') for fps in FPS_PROFILES]))
         for kind,title,values in profiles:
             submenu=self.menu.addMenu(title); group=G.QActionGroup(submenu); group.setExclusive(True); actions=[]
             for value,text in values:
@@ -280,12 +287,24 @@ class DesktopViewer(C.QObject):
             self._audio_toggle.setChecked(True)
         if self._audio_player is not None or self._audio_retry_at is not None:
             self._update_audio()
-        self._update_latency()
+        now = time.monotonic()
+        rtt, sampled_at = session.network_latency_sample()
+        self._update_latency(rtt, sampled_at, now)
+        if self._quality is not None and not self.menu.isVisible():
+            self._quality.update(rtt, sampled_at, now)
         for kind,(menu,actions) in self.groups.items():
             pending=getattr(session,'pending_'+kind)
-            current=session.display_index if kind=='display' else session.fps if kind=='fps' else next((p for p,size in RESOLUTION_PROFILES.items() if size==session.resolution),'')
+            if kind == 'display':
+                selected = pending if pending is not None else session.display_index
+            elif self._quality is not None:
+                selected = getattr(self._quality, kind + '_limit')
+            elif kind == 'fps':
+                selected = pending if pending is not None else session.fps
+            else:
+                selected = pending or next((p for p, size in RESOLUTION_PROFILES.items()
+                                            if size == session.resolution), '')
             menu.setEnabled(session.ready.is_set() and pending is None)
-            for value,action in actions: action.setChecked(value==(pending if pending is not None else current))
+            for value,action in actions: action.setChecked(value == selected)
         frame=session.latest_frame(); first=None
         if frame is not None:
             started=time.perf_counter()
@@ -293,7 +312,13 @@ class DesktopViewer(C.QObject):
             image=frame if frame.mode=='RGB' else frame.convert('RGB'); data=image.tobytes()
             self._image=G.QImage(data,image.width,image.height,image.width*3,G.QImage.Format_RGB888).copy()
             session.record_performance('convert_ui',time.perf_counter()-started)
-            self.status.setText(f'{image.width}×{image.height} · {session.fps} 帧'); self.screen.update()
+            self.screen.update()
+        if self._image is not None:
+            status = f'{self._image.width()}×{self._image.height()} · {session.fps} 帧'
+            if self._quality is not None and self._quality.reduced:
+                status += ' · 自适应'
+            if status != self.status.text():
+                self.status.setText(status)
         return first
 
     def _toggle_audio(self, enabled):
@@ -369,10 +394,9 @@ class DesktopViewer(C.QObject):
         self._audio_toggle.setChecked(False)
         self._audio_toggle.setText('声音连接失败')
         self._audio_toggle.setToolTip(message)
-    def _update_latency(self):
+    def _update_latency(self, rtt, sampled_at, now):
         session=self.session
-        rtt=session.network_rtt_ms
-        fresh=session.network_rtt_updated_at is not None and time.monotonic()-session.network_rtt_updated_at<4
+        fresh=sampled_at is not None and now-sampled_at<MAX_SAMPLE_AGE
         text=f'网络延迟 {rtt:.1f} ms（往返）' if rtt is not None and fresh else '网络延迟 -- ms（测量中）' if session.network_latency else '网络延迟 -- ms（对端需更新）'
         if self.window.width() < 660:
             text = text.replace('网络延迟', '网络').split('（')[0]
@@ -380,6 +404,7 @@ class DesktopViewer(C.QObject):
 
     def select(self,kind,value):
         if kind=='display': self.select_display(value)
+        elif self._quality is not None: self._quality.select(kind, value, time.monotonic())
         else: getattr(self.session,'request_'+kind)(value)
         self.screen.setFocus()
     def select_display(self,index):

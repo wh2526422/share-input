@@ -3,10 +3,11 @@ import select
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hmac import compare_digest
 
 from clipboard_sync import ClipboardSync
+from connection_health import ConnectionHealth, DEGRADED_TIMEOUT, DISCONNECT_TIMEOUT, HEARTBEAT_INTERVAL
 from protocol import MessageType, Protocol
 
 
@@ -21,6 +22,7 @@ class ClientConnection:
     desktop: bool = False
     file_token: str = ''
     input_receive_state: bool = False
+    health: ConnectionHealth = field(default_factory=ConnectionHealth, repr=False)
 
     @property
     def label(self):
@@ -43,7 +45,6 @@ class ServerConnections:
         self._screen_info = Protocol.encode(MessageType.SCREEN_INFO, screen_info)
         self._desktop_channel = desktop_channel
         self._file_channel = file_channel
-        self._heartbeat = Protocol.encode(MessageType.HEARTBEAT, {})
         self._on_message = on_message
         self._log = log
         self._lock = threading.Lock()
@@ -76,6 +77,15 @@ class ServerConnections:
         with self._lock:
             return tuple(self._clients.values())
 
+    def is_connected(self, peer):
+        with self._lock:
+            return self._clients.get(peer.socket) is peer
+
+    def connection_health(self, connection):
+        with self._lock:
+            peer = self._clients.get(connection)
+        return peer.health if peer else None
+
     @property
     def clipboard_content(self):
         with self._lock:
@@ -88,6 +98,7 @@ class ServerConnections:
         with self._clipboard_lock, self._lock:
             listener, self.listener = self.listener, None
             sockets = tuple(self._sockets)
+            peers = tuple(self._clients.values())
             self._sockets.clear()
             self._clients.clear()
             self._pending_clipboard.clear()
@@ -95,6 +106,9 @@ class ServerConnections:
             listener.close()
         for connection in sockets:
             self._close(connection)
+        if self._on_disconnect:
+            for peer in peers:
+                self._on_disconnect(peer)
         self._clipboard.stop()
         if self._accept_thread:
             self._accept_thread.join(timeout=1)
@@ -120,9 +134,9 @@ class ServerConnections:
                     connection.close()
                     break
                 self._sockets.add(connection)
-            threading.Thread(target=self._serve, args=(connection, address), daemon=True).start()
+            threading.Thread(target=self._serve, args=(listener, connection, address), daemon=True).start()
 
-    def _serve(self, connection, address):
+    def _serve(self, listener, connection, address):
         peer = None
         try:
             connection.settimeout(6)
@@ -159,9 +173,9 @@ class ServerConnections:
             self._log(f"客户端已连接：{peer.label} · {width}×{height}", "SUCCESS")
             if peer.file_token:
                 Protocol.send_message(connection, Protocol.encode(MessageType.FILE_CHANNEL, {'ready': True}))
-            self._receive(peer)
+            self._receive(listener, peer)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            if self.listener is not None:
+            if self.listener is listener:
                 self._log(f"客户端连接错误（{address[0]}:{address[1]}）：{exc}", "WARNING")
         finally:
             with self._lock:
@@ -185,11 +199,12 @@ class ServerConnections:
         if peer is not None:
             self._file_channel(peer, connection, data)
 
-    def _receive(self, peer):
+    def _receive(self, listener, peer):
         connection = peer.socket
         last_receive = time.monotonic()
         next_heartbeat = last_receive
-        while self.listener is not None:
+        degraded = False
+        while self.listener is listener:
             with self._lock:
                 clipboard = self._pending_clipboard.pop(connection, None)
             if clipboard is not None:
@@ -197,19 +212,32 @@ class ServerConnections:
 
             now = time.monotonic()
             if now >= next_heartbeat:
-                Protocol.send_message(connection, self._heartbeat)
-                next_heartbeat = now + 2
+                Protocol.send_message(connection, Protocol.encode(MessageType.HEARTBEAT, peer.health.ping()))
+                next_heartbeat = now + HEARTBEAT_INTERVAL
             ready, _, _ = select.select([connection], [], [], 0.1)
             if not ready:
-                if time.monotonic() - last_receive > 6:
+                silent = time.monotonic() - last_receive
+                if silent >= DISCONNECT_TIMEOUT:
+                    self._log(f"客户端连接超时：{peer.label}（{DISCONNECT_TIMEOUT:g} 秒无消息）", "WARNING")
                     return
+                if not degraded and silent >= DEGRADED_TIMEOUT:
+                    degraded = True
+                    self._log(f"客户端连接波动：{peer.label}（{DEGRADED_TIMEOUT:g} 秒无消息）", "WARNING")
                 continue
             result = Protocol.receive_message(connection)
-            if not result:
+            if not result or self.listener is not listener:
                 return
             last_receive = time.monotonic()
+            if degraded:
+                degraded = False
+                self._log(f"客户端连接恢复：{peer.label}", "INFO")
             msg_type, data = result
-            if msg_type == MessageType.HEARTBEAT or not isinstance(data, dict):
+            if not isinstance(data, dict):
+                continue
+            if msg_type == MessageType.HEARTBEAT:
+                response = peer.health.receive(data)
+                if response is not None:
+                    Protocol.send_message(connection, Protocol.encode(MessageType.HEARTBEAT, response))
                 continue
             if msg_type == MessageType.CLIPBOARD:
                 content = data.get('content')
