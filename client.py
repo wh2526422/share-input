@@ -151,6 +151,8 @@ class ClientGUI:
             except tk.TclError:
                 pass
         if not self._input_sender_closed.is_set():
+            if self.connected and platform.system() == 'Darwin':
+                self.input_handler.check_mac_listeners(self._start_input_listeners, self.log)
             self._ui_poll_id = self.root.after(20, self._drain_ui)
 
     def _request_disconnect(self, connection, reason="主连接已中断"):

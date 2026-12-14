@@ -7,6 +7,7 @@ from pynput.keyboard import Key, Controller as KeyboardController
 import threading
 import platform
 import logging
+import time
 from key_mapping import normalize_key_data
 from key_timing import add_caps_time, source_event_time
 from typing import Callable, Dict, Any
@@ -26,6 +27,8 @@ class InputHandler:
             self.mouse_controller = MouseController()
         self.mouse_listener = None
         self.keyboard_listener = None
+        self._next_listener_check = 0
+        self._missing_listeners = []
         self.enabled = True
         self.screen_width = 1920
         self.screen_height = 1080
@@ -35,6 +38,27 @@ class InputHandler:
         self.screen_width = width
         self.screen_height = height
     
+    def check_mac_listeners(self, restart, log):
+        now = time.monotonic()
+        if now < self._next_listener_check:
+            return
+        self._next_listener_check = now + 5
+        missing = []
+        for name, listener in (('鼠标', self.mouse_listener), ('键盘', self.keyboard_listener)):
+            if listener is None or not listener.is_alive():
+                missing.append(name)
+        if missing != self._missing_listeners:
+            self._missing_listeners = missing
+            if missing:
+                log(f"{'、'.join(missing)}监听未运行，正在重试，请确认辅助功能和输入监控权限", "WARNING")
+            else:
+                log("键鼠监听线程已恢复")
+        if missing:
+            try:
+                restart()
+            except Exception as exc:
+                log(f"重建输入监听失败：{exc}", "ERROR")
+
     def start_mouse_listener(self, on_move: Callable, on_click: Callable, on_scroll: Callable):
         """
         启动鼠标监听器

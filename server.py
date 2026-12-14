@@ -149,6 +149,8 @@ class ServerGUI:
 
     def _refresh_connections(self):
         clients = self.connections.clients()
+        if clients and clients == self._listed_clients and platform.system() == 'Darwin':
+            self.input_handler.check_mac_listeners(self._start_input_listeners, self.log)
         if clients == self._listed_clients:
             self._update_connection_info()
             return
@@ -160,6 +162,8 @@ class ServerGUI:
             try:
                 self._start_input_listeners()
                 self._input_started = True
+                self.log("已请求启动输入监听")
+                self.log("💡 点击按钮切换控制模式")
             except Exception as exc:
                 self.log(f"无法启动键鼠监听：{exc}", "ERROR")
         with self._input_lock:
@@ -480,8 +484,6 @@ class ServerGUI:
             on_release=self._on_key_release
         )
         
-        self.log("输入监听已启动")
-        self.log("💡 点击按钮切换控制模式")
     
     def _send_to_clients(self, targets, msg_type, data):
         if not targets:
