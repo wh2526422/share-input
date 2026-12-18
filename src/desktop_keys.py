@@ -1,5 +1,5 @@
 """投屏窗口的键名转换与按键跟踪。"""
-from key_mapping import ANSI_MAC_LETTERS
+from key_mapping import ANSI_MAC_LETTERS, MAC_KEYPAD_X11
 from key_timing import add_caps_time, valid_event_time
 
 
@@ -64,9 +64,10 @@ def _mac_shortcut(payload, code):
 
 
 class DesktopKeys:
-    def __init__(self, send_input, aqua=False, sync_modifiers=False):
+    def __init__(self, send_input, aqua=False, sync_modifiers=False, linux_host=False):
         self._send = send_input
         self._aqua = aqua
+        self._mac_to_linux = aqua and linux_host
         self._sync_modifier_state = sync_modifiers
         self._pressed = {}
 
@@ -120,7 +121,9 @@ class DesktopKeys:
                 for code in codes:
                     # X11 的独立 Super/Hyper 不一定包含在 Qt.MetaModifier 中。
                     # Qt 状态只用于清理补发的键；实际收到的物理键沿用其松键事件。
-                    if not self._sync_modifier_state or code == 0x100 + mask:
+                    # Mac → Linux 也用后续按键或鼠标状态纠正漏掉的 Shift 松键。
+                    if (not self._sync_modifier_state or code == 0x100 + mask
+                            or (self._mac_to_linux and group == 'shift' and press_missing)):
                         self._release(code)
 
     def sync_modifiers(self, state):
@@ -143,7 +146,14 @@ class DesktopKeys:
                 self._release(0x100 + MAC_MODIFIER_MASKS[group])
             elif isinstance(state, int):
                 self._sync_modifiers(state)
-                if self._aqua and state & (MAC_MODIFIER_MASKS['ctrl'] | MAC_MODIFIER_MASKS['cmd'] | MAC_MODIFIER_MASKS['alt']):
+                if self._mac_to_linux and code in MAC_KEYPAD_X11 and payload:
+                    payload.update(platform='Darwin', mac_keypad=code)
+                elif self._mac_to_linux and state & MAC_MODIFIER_MASKS['shift'] and code in MAC_SHORTCUT_KEYS:
+                    # 保留原字符供旧端回退，让 XTEST 按基础键和实际 Shift 状态生成符号。
+                    base = MAC_SHORTCUT_KEYS[code]
+                    payload = payload or {'type': 'char', 'char': base}
+                    payload.update(platform='Darwin', shortcut=True, shortcut_char=base)
+                elif self._aqua and state & (MAC_MODIFIER_MASKS['ctrl'] | MAC_MODIFIER_MASKS['cmd'] | MAC_MODIFIER_MASKS['alt']):
                     payload = _mac_shortcut(payload, code)
         if payload:
             if payload.get('name') == 'caps_lock' and code in self._pressed:
@@ -154,6 +164,9 @@ class DesktopKeys:
 
     def release(self, event):
         self._release(self._code(event), getattr(event, 'caps_time_ms', None))
+        if self._mac_to_linux and _modifier_group(key_payload(event)) == 'shift':
+            # Qt 的修饰键松键事件可能仍带有松开前的 Shift 标记。
+            self._release(0x100 + MAC_MODIFIER_MASKS['shift'])
         if self._sync_modifier_state:
             state = getattr(event, 'state', None)
             if isinstance(state, int):

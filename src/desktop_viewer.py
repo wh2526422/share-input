@@ -178,7 +178,8 @@ class DesktopViewer(C.QObject):
         self._input_epoch=0
         adaptive = session.network_latency and (session.live_resolution or session.live_fps)
         self._quality = DesktopQuality(session) if adaptive else None
-        self._keys=DesktopKeys(session.send_input,aqua=sys.platform=='darwin',sync_modifiers=True)
+        self._keys=DesktopKeys(session.send_input,aqua=sys.platform=='darwin',sync_modifiers=True,
+                               linux_host=session.host_platform=='Linux')
         self.screen=Screen(self); layout=W.QVBoxLayout(self.window); layout.setContentsMargins(0,0,0,0); layout.addWidget(self.screen)
         self.toolbar=W.QFrame(self.window); self.toolbar.setObjectName('remoteToolbar')
         self.toolbar.setStyleSheet('QFrame#remoteToolbar {background:#f7f8fb; border:1px solid #dce1ea; border-radius:10px;} QLabel {background:transparent; color:#5a6474;}')

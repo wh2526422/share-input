@@ -24,6 +24,14 @@ ANSI_MAC_LETTERS = dict(zip('abcdefghijklmnopqrstuvwxyz',
      45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6)))
 
 
+# Mac 独立小键盘虚拟键码对应的 X11 KP_* keysym。
+MAC_KEYPAD_X11 = dict(zip((82, 83, 84, 85, 86, 87, 88, 89, 91, 92), range(0xFFB0, 0xFFBA)))
+MAC_KEYPAD_X11.update({
+    65: 0xFFAE, 67: 0xFFAA, 69: 0xFFAB, 75: 0xFFAF, 76: 0xFF8D,
+    78: 0xFFAD, 81: 0xFFBD,  # Decimal, Multiply, Add, Divide, Enter, Subtract, Equal
+})
+
+
 def normalize_key_data(data, target):
     data = dict(data)
     if target == 'Darwin' and (

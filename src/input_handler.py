@@ -8,7 +8,7 @@ import threading
 import platform
 import logging
 import time
-from key_mapping import normalize_key_data
+from key_mapping import MAC_KEYPAD_X11, normalize_key_data
 from key_timing import add_caps_time, source_event_time
 from typing import Callable, Dict, Any
 
@@ -248,6 +248,13 @@ class InputHandler:
             key_data = normalize_key_data(key_data, system)
             key_type = key_data.get('type', 'unknown')
             
+            keypad = key_data.get('mac_keypad')
+            if (system == 'Linux' and key_data.get('platform') == 'Darwin'
+                    and type(keypad) is int and keypad in MAC_KEYPAD_X11):
+                keysym = MAC_KEYPAD_X11[keypad]
+                if keysym in getattr(self.keyboard_controller, 'keyboard_mapping', {}):
+                    return keyboard.KeyCode.from_vk(keysym)
+
             # 普通字符键
             if key_type == 'char':
                 char = key_data['char']
