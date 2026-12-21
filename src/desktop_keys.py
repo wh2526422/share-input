@@ -148,7 +148,10 @@ class DesktopKeys:
                 self._sync_modifiers(state)
                 if self._mac_to_linux and code in MAC_KEYPAD_X11 and payload:
                     payload.update(platform='Darwin', mac_keypad=code)
-                elif self._mac_to_linux and state & MAC_MODIFIER_MASKS['shift'] and code in MAC_SHORTCUT_KEYS:
+                elif (self._mac_to_linux and code in MAC_SHORTCUT_KEYS
+                      and (state & MAC_MODIFIER_MASKS['shift']
+                           or (state == 0 and MAC_SHORTCUT_KEYS[code] in (',', '.')))):
+                    # 单击 Shift 切换输入法后，逗号和句号也交给 Linux 按当前模式处理。
                     # 保留原字符供旧端回退，让 XTEST 按基础键和实际 Shift 状态生成符号。
                     base = MAC_SHORTCUT_KEYS[code]
                     payload = payload or {'type': 'char', 'char': base}
