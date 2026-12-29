@@ -139,6 +139,8 @@ DXGI 不可用、桌面失效或采集异常时，会回退到 GDI/MSS，并在�
 
 用 Mac 控制 Linux/X11 时，Control 对应 Ctrl，Option 对应 Alt，Command 对应 Super。复制和粘贴使用 Control+C/V。
 
+Mac 投屏控制 Linux 时，外接键盘的 Insert（macOS 上的 Help 键位）按 Insert 转发。两端更新后，在 GNOME 终端按 Shift+Insert 等同于按 Ctrl+Shift+V，粘贴已复制的内容。若只用鼠标选中了文字，可用鼠标中键粘贴选区。其他窗口仍接收原始 Shift+Insert。
+
 在 Linux 投屏窗口里控制 Mac 时，Win+C／Win+V 对应 Mac 的 ⌘C／⌘V。Qt 窗口保留左右 Super/Meta 键，并根据事件中的修饰键状态补齐漏收的按下事件。控制 Linux/X11 上的投屏画面时会抓取键盘，让 Alt+Tab 等组合键交给远端；按 Shift+Esc、打开控制菜单、失焦或关闭窗口会释放抓取和按住的键。点击画面恢复控制。也可使用“控制”菜单里的“复制 ⌘C”“粘贴 ⌘V”。
 
 按键含义与单独共享键盘一致：Win/Super 对应 Command，Alt 对应 Option。因此 Mac 的默认应用切换快捷键 ⌘Tab 对应 Win+Tab；Alt+Tab 传送的是 Option+Tab。

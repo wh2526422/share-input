@@ -136,6 +136,9 @@ class DesktopKeys:
         code = self._code(event)
         if code is None:
             return
+        if self._mac_to_linux and code == 0x72:
+            # 外接键盘的 Insert 在 macOS 上报为 Help，Qt 的按键文本为空。
+            payload = {'type': 'special', 'name': 'insert', 'platform': 'Darwin'}
         if self._aqua or self._sync_modifier_state:
             group = _modifier_group(payload)
             state = getattr(event, 'state', None)
@@ -146,14 +149,14 @@ class DesktopKeys:
                 self._release(0x100 + MAC_MODIFIER_MASKS[group])
             elif isinstance(state, int):
                 self._sync_modifiers(state)
+                base = MAC_SHORTCUT_KEYS.get(code) if self._mac_to_linux else None
+                char = payload.get('char', '') if payload else ''
                 if self._mac_to_linux and code in MAC_KEYPAD_X11 and payload:
                     payload.update(platform='Darwin', mac_keypad=code)
-                elif (self._mac_to_linux and code in MAC_SHORTCUT_KEYS
-                      and (state & MAC_MODIFIER_MASKS['shift']
-                           or (state == 0 and MAC_SHORTCUT_KEYS[code] in (',', '.')))):
-                    # 单击 Shift 切换输入法后，逗号和句号也交给 Linux 按当前模式处理。
-                    # 保留原字符供旧端回退，让 XTEST 按基础键和实际 Shift 状态生成符号。
-                    base = MAC_SHORTCUT_KEYS[code]
+                elif base and (state & MAC_MODIFIER_MASKS['shift']
+                               or (state == 0 and (char.lower() == base or base in (',', '.')))):
+                    # GNOME 总览不接收 XSendEvent 字符，普通键也走 XTEST。
+                    # 保留输入法已转换的字符，逗号和句号仍由 Linux 输入法处理。
                     payload = payload or {'type': 'char', 'char': base}
                     payload.update(platform='Darwin', shortcut=True, shortcut_char=base)
                 elif self._aqua and state & (MAC_MODIFIER_MASKS['ctrl'] | MAC_MODIFIER_MASKS['cmd'] | MAC_MODIFIER_MASKS['alt']):

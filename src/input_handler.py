@@ -27,6 +27,7 @@ class InputHandler:
             self.mouse_controller = MouseController()
         self.mouse_listener = None
         self.keyboard_listener = None
+        self._mac_insert_paste = None
         self._next_listener_check = 0
         self._missing_listeners = []
         self.enabled = True
@@ -209,10 +210,41 @@ class InputHandler:
         self.mouse_controller.scroll(dx, dy)
         self.enabled = True
     
+    def _mac_insert_in_terminal(self, key_data, pressed):
+        if (key_data.get('name') != 'insert' or key_data.get('platform') != 'Darwin'
+                or key_data.get('type') != 'special' or platform.system() != 'Linux'):
+            return False
+        # 只在首次按下时判断，长按、先松 Shift 或窗口切换都要配对原来的松键。
+        if not pressed:
+            pasted, self._mac_insert_paste = self._mac_insert_paste, None
+            return pasted
+        if self._mac_insert_paste is not None:
+            return self._mac_insert_paste
+        self._mac_insert_paste = False
+        controller = self.keyboard_controller
+        with controller.modifiers as modifiers:
+            if modifiers != {Key.shift}:
+                return False
+        try:
+            window = controller._display.get_input_focus().focus
+            wm_class = window.get_wm_class()
+        except Exception:
+            # 焦点窗口可能已销毁，保留原始 Insert。
+            return False
+        if not wm_class or wm_class[-1] != 'Gnome-terminal':
+            return False
+        # GNOME 终端的 Shift+Insert 读取 PRIMARY；Shift 已按住，补 Ctrl+V 读取 CLIPBOARD。
+        self._mac_insert_paste = True
+        with controller.pressed(Key.ctrl_l):
+            controller.tap(keyboard.KeyCode.from_vk(ord('v')))
+        return True
+
     def simulate_key_press(self, key_data: Dict[str, Any]):
         """模拟按键按下"""
         self.enabled = False
         try:
+            if self._mac_insert_in_terminal(key_data, True):
+                return
             key = self._parse_key(key_data)
             if key:
                 if platform.system() == 'Darwin' and key == Key.caps_lock:
@@ -230,6 +262,8 @@ class InputHandler:
         try:
             if key_data.get('cancelled') is True:
                 self.cancel_pending_caps_lock()
+            if self._mac_insert_in_terminal(key_data, False):
+                return
             key = self._parse_key(key_data)
             if key:
                 if platform.system() == 'Darwin' and key == Key.caps_lock:
