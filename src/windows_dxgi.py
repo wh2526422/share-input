@@ -157,7 +157,7 @@ class DXGICapture:
         self._scaled = self.size != self._source_size
         self._refs = []
         self._closed = False
-        self._frame_held = self._has_frame = False
+        self._frame_held = False
         self._context = self._duplication = None
         self._release_frame = None
         try:
@@ -449,9 +449,9 @@ float4 main(float4 position : SV_Position) : SV_Target {{
             _check(status, 'AcquireNextFrame')
             self._frame_held = True
             try:
-                # Pointer-only updates need no video packet. Always read the
-                # first successful acquisition, even if its timestamp is zero.
-                if self._has_frame and not info.LastPresentTime:
+                # Even the first acquisition after DuplicateOutput can be a
+                # pointer-only update with an empty desktop surface.
+                if not info.LastPresentTime:
                     return None
                 if not resource:
                     raise OSError('Windows DXGI acquired no desktop resource')
@@ -486,7 +486,6 @@ float4 main(float4 position : SV_Position) : SV_Target {{
                     else:
                         from PIL import Image
                         image = Image.frombytes('RGB', self.size, pixels, 'raw', 'BGRX', mapped.RowPitch, 1)
-                    self._has_frame = True
                     return image
                 finally:
                     self._unmap(self._staging, 0)

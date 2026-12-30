@@ -220,6 +220,10 @@ class DesktopViewer(C.QObject):
                 action=submenu.addAction(text); action.setCheckable(True); group.addAction(action)
                 connect_signal(action.triggered, lambda checked=False,k=kind,v=value:self.select(k,v)); actions.append((value,action))
             self.groups[kind]=(submenu,actions)
+        if adaptive and session.live_resolution:
+            auto_resolution = self.menu.addAction('自动调整分辨率')
+            auto_resolution.setCheckable(True)
+            connect_signal(auto_resolution.toggled, lambda enabled: self.select('auto_resolution', enabled))
         if session.audio_supported:
             audio_menu = self.menu.addMenu('远端音量')
             volume_action = W.QWidgetAction(audio_menu)

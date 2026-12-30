@@ -18,6 +18,7 @@ class DesktopQuality:
         self.session = session
         self.fps_limit = session.fps
         self.resolution_limit = self._profile()
+        self.auto_resolution = False
         self._baseline = None
         self._last_sample = None
         self._congested = 0
@@ -29,7 +30,9 @@ class DesktopQuality:
                     if size == self.session.resolution)
 
     def select(self, kind, value, now):
-        if kind == 'fps':
+        if kind == 'auto_resolution':
+            self.auto_resolution = value
+        elif kind == 'fps':
             if value != self.session.fps and not self.session.request_fps(value):
                 return
             self.fps_limit = value
@@ -43,11 +46,19 @@ class DesktopQuality:
     @property
     def reduced(self):
         return (self.session.fps < self.fps_limit
-                or self.session.resolution < RESOLUTION_PROFILES[self.resolution_limit])
+                or (self.auto_resolution
+                    and self.session.resolution < RESOLUTION_PROFILES[self.resolution_limit]))
 
     def update(self, rtt, sampled_at, now):
         session = self.session
         if not session.first_frame.is_set():
+            return
+        # When switching back to fixed resolution, wait for any in-flight
+        # change to finish, then restore the user's choice even without RTT.
+        if (not self.auto_resolution and session.live_resolution
+                and session.resolution != RESOLUTION_PROFILES[self.resolution_limit]):
+            if session.pending_resolution is None and session.pending_display is None:
+                session.request_resolution(self.resolution_limit)
             return
         if rtt is None or sampled_at is None or now - sampled_at >= MAX_SAMPLE_AGE:
             self._congested = self._healthy = 0
@@ -86,14 +97,15 @@ class DesktopQuality:
         if session.live_fps and fps_step > 0:
             return session.request_fps(FPS_PROFILES[fps_step - 1])
         resolution_step = RESOLUTION_ORDER.index(self._profile())
-        if session.live_resolution and resolution_step > 0:
+        if self.auto_resolution and session.live_resolution and resolution_step > 0:
             return session.request_resolution(RESOLUTION_ORDER[resolution_step - 1])
         return False
 
     def _restore(self):
         session = self.session
         resolution_step = RESOLUTION_ORDER.index(self._profile())
-        if session.live_resolution and resolution_step < RESOLUTION_ORDER.index(self.resolution_limit):
+        if (self.auto_resolution and session.live_resolution
+                and resolution_step < RESOLUTION_ORDER.index(self.resolution_limit)):
             return session.request_resolution(RESOLUTION_ORDER[resolution_step + 1])
         fps_step = FPS_PROFILES.index(session.fps)
         if session.live_fps and session.fps < self.fps_limit:
